@@ -3,8 +3,11 @@
   "args": ["run.sh"],
   "restart_policy": "always",
   "display_name": "Voice Wake",
-  "description": "macOS local wake-word listener ('Hey Gravity') and Auxiliary Pane control panel for Antigravity.",
+  "description": "Offline macOS wake-word and global hotkey listener with Auxiliary Pane control panel for Antigravity.",
   "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
   "ui_config": {
     "display_name": "Voice Wake",
     "views": [

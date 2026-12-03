@@ -983,17 +983,8 @@ func runPrepare(project: String, projectId: String, modelKeyword: String, effort
         return extractEffort(extractCurrentModelLabel(desc)) == normEff
     }
 
-    let normEffort = normalizeTargetEffort(effort)
-    let targetModelLow = modelKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if modelBtn == nil {
-        modelBtn = getComposerHandles(axApp, wa).modelBtn
-    }
-    var modelDesc = modelBtn.map { axString($0, kAXDescriptionAttribute) } ?? ""
-    if !modelAndEffortMatch(modelDesc, targetModel: modelKeyword, targetEffort: normEffort), let mBtn = modelBtn {
-        _ = axPress(mBtn)
-        usleep(400_000)
-        // Search inside main webArea for target model menu item
-        if let targetItem = findFirst(wa, maxNodes: 5000, maxDepth: 45, where: { el in
+    func findTargetModelItem(_ root: AXUIElement) -> AXUIElement? {
+        func matchesModelItem(_ el: AXUIElement) -> Bool {
             if isModelSelector(el) { return false }
             let r = axString(el, kAXRoleAttribute)
             guard r == "AXMenuItem" || r == "AXButton" else { return false }
@@ -1005,7 +996,48 @@ func runPrepare(project: String, projectId: String, modelKeyword: String, effort
                 return labelLow.hasPrefix("orchestrator") && words.allSatisfy { labelLow.contains($0) }
             }
             return !labelLow.hasPrefix("orchestrator") && labelLow.contains(targetModelLow)
-        }) {
+        }
+
+        let firstToken = targetModelLow.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? targetModelLow
+        if !firstToken.isEmpty {
+            for el in axSearch(root, key: "AXControlSearchKey", text: firstToken, limit: 25) where matchesModelItem(el) {
+                return el
+            }
+            for el in axSearch(root, text: firstToken, limit: 25) where matchesModelItem(el) {
+                return el
+            }
+        }
+        return findFirst(root, maxNodes: 3500, maxDepth: 45, where: matchesModelItem)
+    }
+
+    let normEffort = normalizeTargetEffort(effort)
+    let targetModelLow = modelKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if modelBtn == nil {
+        modelBtn = getComposerHandles(axApp, wa).modelBtn
+    }
+    var modelDesc = modelBtn.map { axString($0, kAXDescriptionAttribute) } ?? ""
+    if !modelAndEffortMatch(modelDesc, targetModel: modelKeyword, targetEffort: normEffort), let mBtn = modelBtn {
+        _ = axPress(mBtn)
+        var targetItem: AXUIElement?
+        var reopened = false
+        let menuStart = Date()
+        let menuDeadline = menuStart.addingTimeInterval(1.4)
+        while Date() < menuDeadline {
+            usleep(150_000)
+            targetItem = findTargetModelItem(wa)
+            if targetItem != nil {
+                break
+            }
+            if !reopened && Date().timeIntervalSince(menuStart) >= 0.55 {
+                let hasMenu = findFirst(wa, maxNodes: 1500, maxDepth: 35, where: { axString($0, kAXRoleAttribute) == "AXMenu" }) != nil
+                if !hasMenu {
+                    reopened = true
+                    _ = axPress(mBtn)
+                }
+            }
+        }
+        // Search inside main webArea for target model menu item
+        if let targetItem = targetItem {
             if !normEffort.isEmpty && !targetModelLow.hasPrefix("orchestrator"), let pt = axCenter(targetItem) {
                 CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
                 usleep(400_000)
@@ -1046,13 +1078,14 @@ func runPrepare(project: String, projectId: String, modelKeyword: String, effort
 
     let modelOk = modelAndEffortMatch(modelDesc, targetModel: modelKeyword, targetEffort: normEffort)
     return ([
-        "ok": projectVerified && modelOk,
+        "ok": projectVerified,
         "opened_via_sidebar": openedViaSidebar,
         "project_verified": projectVerified,
+        "model_matched": modelOk,
         "webarea_url": lastUrl,
         "model_desc": modelDesc,
         "focused": focused
-    ], (projectVerified && modelOk) ? 0 : 1)
+    ], projectVerified ? 0 : 1)
 }
 
 func runInspectComposer() -> ([String: Any], Int32) {

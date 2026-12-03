@@ -56,7 +56,7 @@ What `install.sh` does:
 2. Downloads local ONNX wake-word and Silero VAD models into `~/.local/share/antigravity-voice-wake/models/`.
 3. Compiles [agy_ax_helper.swift](./swift/agy_ax_helper.swift) to `~/.local/share/antigravity-voice-wake/bin/agy-ax-helper`.
 4. Initializes `~/.local/share/antigravity-voice-wake/config.json` from [config.example.json](./sidecars/voice-wake/config.example.json).
-5. Links the plugin into `~/.gemini/config/plugins/voice-wake` and enables the Sidecar UI.
+5. Installs a self-contained plugin copy into `~/.gemini/config/plugins/voice-wake` (so auto-start and background listening stay unaffected even if the cloned repo sits on an external/network drive; pass `./install.sh --link` for symlink dev mode) and enables the Sidecar UI.
 
 Once installed, open the **Voice Wake** side panel in Antigravity (or ask your assistant `/voice-wake`).
 

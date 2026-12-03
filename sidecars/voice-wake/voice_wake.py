@@ -742,17 +742,61 @@ class SingleInstanceLock:
         self.path = path
         self._handle: Any = None
 
-    def acquire(self) -> None:
+    def acquire(self, timeout: float = 6.0) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._handle = self.path.open("w", encoding="utf-8")
-        try:
-            fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            self._handle.close()
-            self._handle = None
-            raise RuntimeError(f"Another voice-wake instance is already running ({self.path})") from exc
-        self._handle.write(f"{os.getpid()}\n")
-        self._handle.flush()
+        deadline = time.monotonic() + max(0.2, timeout)
+        orphan_signaled = False
+        start_ts = time.monotonic()
+
+        while True:
+            fh = self.path.open("a+", encoding="utf-8")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._handle = fh
+                fh.seek(0)
+                fh.truncate()
+                fh.write(f"{os.getpid()}\n")
+                fh.flush()
+                return
+            except OSError as exc:
+                holder_pid: int | None = None
+                try:
+                    fh.seek(0)
+                    raw_pid = fh.read().strip().splitlines()[0].strip()
+                    if raw_pid.isdigit():
+                        holder_pid = int(raw_pid)
+                except Exception:  # noqa: BLE001
+                    holder_pid = None
+                fh.close()
+
+                now = time.monotonic()
+                if (
+                    not orphan_signaled
+                    and holder_pid
+                    and holder_pid > 1
+                    and holder_pid != os.getpid()
+                    and (now - start_ts) >= 2.5
+                ):
+                    orphan_signaled = True
+                    try:
+                        proc = subprocess.run(
+                            ["ps", "-o", "ppid=,command=", "-p", str(holder_pid)],
+                            capture_output=True,
+                            text=True,
+                            timeout=2.0,
+                            check=False,
+                        )
+                        line = proc.stdout.strip()
+                        if proc.returncode == 0 and line:
+                            parts = line.split(None, 1)
+                            if len(parts) == 2 and parts[0].strip() == "1" and "voice_wake.py" in parts[1]:
+                                os.kill(holder_pid, signal.SIGTERM)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+
+                if now >= deadline:
+                    raise RuntimeError(f"Another voice-wake instance is already running ({self.path})") from exc
+                time.sleep(0.2)
 
     def release(self) -> None:
         if self._handle is not None:
@@ -929,6 +973,61 @@ def play_sound(sound_path: str, volume: float, wait: bool = True) -> None:
         pass
 
 
+_AUDIO_RESET_LOCK = threading.Lock()
+
+
+def reset_portaudio() -> None:
+    """Re-initialize PortAudio so CoreAudio device IDs refresh after sleep/wake or hotplug."""
+    with _AUDIO_RESET_LOCK:
+        for action in ("_terminate", "_initialize"):
+            fn = getattr(sd, action, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    pass
+            if action == "_terminate":
+                time.sleep(0.1)
+
+
+def query_audio_devices_safe() -> Any:
+    try:
+        return sd.query_devices()
+    except Exception:  # noqa: BLE001
+        reset_portaudio()
+        try:
+            return sd.query_devices()
+        except Exception:  # noqa: BLE001
+            return []
+
+
+def open_input_stream(
+    device_idx: int | None,
+    blocksize: int,
+    callback: Any,
+    latency: str | None = "high",
+) -> sd.InputStream:
+    kwargs: dict[str, Any] = {
+        "samplerate": SAMPLE_RATE,
+        "channels": 1,
+        "dtype": "float32",
+        "blocksize": blocksize,
+        "callback": callback,
+    }
+    if latency is not None:
+        kwargs["latency"] = latency
+    try:
+        return sd.InputStream(device=device_idx, **kwargs)
+    except Exception:  # noqa: BLE001
+        reset_portaudio()
+        try:
+            return sd.InputStream(device=device_idx, **kwargs)
+        except Exception:  # noqa: BLE001
+            if device_idx is not None:
+                return sd.InputStream(device=None, **kwargs)
+            raise
+
+
 def get_default_input_index() -> int | None:
     try:
         val = sd.default.device[0]
@@ -942,7 +1041,7 @@ def get_default_input_index() -> int | None:
 
 
 def list_input_mics(builtin_name: str | None = None) -> list[dict[str, Any]]:
-    devices = sd.query_devices()
+    devices = query_audio_devices_safe()
     default_in = get_default_input_index()
     if builtin_name is None:
         ax_info = run_ax_helper("builtin-mic", timeout=3.0)
@@ -970,7 +1069,7 @@ def list_input_mics(builtin_name: str | None = None) -> list[dict[str, Any]]:
 
 def resolve_input_device(mic_mode: str) -> tuple[int | None, str]:
     """Resolve sounddevice input index, preferring Built-in Mic to protect Bluetooth A2DP."""
-    devices = sd.query_devices()
+    devices = query_audio_devices_safe()
     input_devices = [
         (idx, dev) for idx, dev in enumerate(devices) if int(dev.get("max_input_channels", 0)) > 0
     ]
@@ -1049,6 +1148,7 @@ class RuntimeState:
         self.mic_released_event.set()
         self.recording_done_event = threading.Event()
         self.recording_done_event.set()
+        self._log_count = 0
 
     def set_state(self, state: str, error: str = "") -> None:
         with self.lock:
@@ -1063,10 +1163,14 @@ class RuntimeState:
         }
         with self.lock:
             self.last_event = record
+            self._log_count += 1
+            should_check_rotate = self._log_count == 1 or (self._log_count % 100 == 0)
         line = json.dumps(record, ensure_ascii=False)
         print(line, file=sys.stderr, flush=True)
         try:
             LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+            if should_check_rotate and LOG_FILE.is_file() and LOG_FILE.stat().st_size > 2 * 1024 * 1024:
+                os.replace(LOG_FILE, LOG_FILE.with_name("voice-wake.log.1"))
             with LOG_FILE.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         except OSError:
@@ -1074,7 +1178,7 @@ class RuntimeState:
 
 
 class HotkeyWatcher:
-    """Manages the native Carbon global hotkey subprocess alongside voice wake."""
+    """Manages and auto-recovers the native Carbon global hotkey subprocess."""
 
     def __init__(self, runtime: RuntimeState) -> None:
         self.runtime = runtime
@@ -1083,9 +1187,12 @@ class HotkeyWatcher:
         self._thread: threading.Thread | None = None
         self._enabled = False
         self._hotkey = ""
+        self._gen = 0
 
     def reconfigure(self, enabled: bool, hotkey: str) -> None:
         with self._lock:
+            self._gen += 1
+            gen = self._gen
             self._stop_locked()
             self._enabled = enabled
             self._hotkey = hotkey
@@ -1094,17 +1201,8 @@ class HotkeyWatcher:
                     self.runtime.hotkey_registered = False
                     self.runtime.hotkey_error = "" if not enabled else "helper_missing"
                 return
-            self._proc = subprocess.Popen(
-                [str(AX_HELPER_BIN), "watch-hotkey", "--hotkey", hotkey],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
-            proc = self._proc
             self._thread = threading.Thread(
-                target=self._read_loop, args=(proc, hotkey), daemon=True, name="voice-wake-hotkey"
+                target=self._supervise_loop, args=(gen, hotkey), daemon=True, name="voice-wake-hotkey"
             )
             self._thread.start()
 
@@ -1129,48 +1227,86 @@ class HotkeyWatcher:
 
     def stop(self) -> None:
         with self._lock:
+            self._gen += 1
+            self._enabled = False
             self._stop_locked()
 
-    def _read_loop(self, proc: subprocess.Popen[str], hotkey: str) -> None:
-        if proc.stdout is not None:
-            for raw in proc.stdout:
-                line = raw.strip()
-                if not line:
-                    continue
+    def _supervise_loop(self, gen: int, hotkey: str) -> None:
+        backoff = 1.5
+        while not self.runtime.stop_event.is_set():
+            with self._lock:
+                if self._gen != gen or not self._enabled or self.runtime.stop_event.is_set():
+                    return
                 try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                ev = msg.get("event", "")
-                if ev == "hotkey_registered":
-                    with self.runtime.lock:
-                        self.runtime.hotkey_registered = True
-                        self.runtime.hotkey_error = ""
-                    self.runtime.log("hotkey_registered", hotkey=msg.get("hotkey", hotkey))
-                elif ev == "hotkey_pressed":
-                    with self.runtime.lock:
-                        busy = self.runtime.state in ("preparing", "dictating", "submitting")
-                        if not busy:
-                            self.runtime.manual_dry_run = False
-                            self.runtime.manual_trigger_source = "hotkey"
-                            self.runtime.manual_trigger_event.set()
-                    if not busy:
-                        self.runtime.log("hotkey_pressed", hotkey=msg.get("hotkey", hotkey))
-                elif msg.get("ok") is False:
-                    err = str(msg.get("error", "hotkey_failed"))
+                    proc = subprocess.Popen(
+                        [str(AX_HELPER_BIN), "watch-hotkey", "--hotkey", hotkey],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        bufsize=1,
+                    )
+                except OSError as exc:
+                    proc = None
                     with self.runtime.lock:
                         self.runtime.hotkey_registered = False
-                        self.runtime.hotkey_error = err
-                    self.runtime.log("hotkey_error", hotkey=hotkey, error=err, detail=msg)
-        rc = proc.wait()
-        if rc != 0 and not self.runtime.stop_event.is_set():
-            stderr_txt = proc.stderr.read().strip() if proc.stderr else ""
-            with self.runtime.lock:
-                # Only update if still current proc or failed before registration
-                if self._proc is proc or not self.runtime.hotkey_registered:
+                        self.runtime.hotkey_error = str(exc)
+                if proc is not None:
+                    self._proc = proc
+            if proc is not None:
+                registered_this_run = False
+                fatal_err = False
+                if proc.stdout is not None:
+                    for raw in proc.stdout:
+                        line = raw.strip()
+                        if not line:
+                            continue
+                        try:
+                            msg = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        ev = msg.get("event", "")
+                        if ev == "hotkey_registered":
+                            registered_this_run = True
+                            backoff = 1.5
+                            with self.runtime.lock:
+                                self.runtime.hotkey_registered = True
+                                self.runtime.hotkey_error = ""
+                            self.runtime.log("hotkey_registered", hotkey=msg.get("hotkey", hotkey))
+                        elif ev == "hotkey_pressed":
+                            with self.runtime.lock:
+                                busy = self.runtime.state in ("preparing", "dictating", "submitting")
+                                if not busy:
+                                    self.runtime.manual_dry_run = False
+                                    self.runtime.manual_trigger_source = "hotkey"
+                                    self.runtime.manual_trigger_event.set()
+                            if not busy:
+                                self.runtime.log("hotkey_pressed", hotkey=msg.get("hotkey", hotkey))
+                        elif msg.get("ok") is False:
+                            err = str(msg.get("error", "hotkey_failed"))
+                            if err == "invalid_hotkey":
+                                fatal_err = True
+                            with self.runtime.lock:
+                                self.runtime.hotkey_registered = False
+                                self.runtime.hotkey_error = err
+                            self.runtime.log("hotkey_error", hotkey=hotkey, error=err, detail=msg)
+                rc = proc.wait()
+                stderr_txt = proc.stderr.read().strip() if proc.stderr else ""
+                with self._lock:
+                    stale = self._gen != gen or not self._enabled or self.runtime.stop_event.is_set()
+                    if self._proc is proc:
+                        self._proc = None
+                if stale or fatal_err:
+                    return
+                with self.runtime.lock:
                     self.runtime.hotkey_registered = False
                     if not self.runtime.hotkey_error:
                         self.runtime.hotkey_error = stderr_txt or f"exit_{rc}"
+                if not registered_this_run or rc != 0:
+                    self.runtime.log("hotkey_respawn", hotkey=hotkey, returncode=rc, delay_sec=backoff)
+            if self.runtime.stop_event.wait(backoff):
+                return
+            backoff = min(10.0, backoff * 2.0)
 
 
 def read_recent_logs(limit: int = 40) -> list[dict[str, Any]]:
@@ -1259,15 +1395,7 @@ def monitor_dictation_and_submit(
     poller_thread.start()
 
     try:
-        with sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="float32",
-            blocksize=1024,
-            latency="high",
-            device=device_idx,
-            callback=callback,
-        ):
+        with open_input_stream(device_idx, 1024, callback, latency="high"):
             while True:
                 if runtime is not None and runtime.stop_event.is_set():
                     reason = "daemon_stopping"
@@ -1415,7 +1543,13 @@ def handle_wake_handoff(
 
     if runtime is not None:
         runtime.set_state("dictating")
-    outcome = monitor_dictation_and_submit(cfg, device_idx, runtime=runtime, dry_run_submit=dry_run_submit)
+    try:
+        outcome = monitor_dictation_and_submit(cfg, device_idx, runtime=runtime, dry_run_submit=dry_run_submit)
+    except Exception as exc:  # noqa: BLE001
+        _ = run_ax_helper("stop-dictation", timeout=4.0)
+        play_sound(cfg.sounds.cancel, cfg.sounds.volume, wait=False)
+        emit("dictation_error", error=str(exc))
+        return {"ok": False, "stage": "dictation", "error": str(exc)}
     emit("dictation_outcome", **outcome)
     return outcome
 
@@ -1483,16 +1617,12 @@ def listen_for_wake_word(
         return matched_kw
 
     runtime.mic_released_event.clear()
+    recover_reason = ""
     try:
-        with sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=1,
-            dtype="float32",
-            blocksize=1024,
-            latency="high",
-            device=device_idx,
-            callback=callback,
-        ):
+        with open_input_stream(device_idx, 1024, callback, latency="high") as stream:
+            last_chunk_mono = time.monotonic()
+            last_wall = time.time()
+            last_dev_check_mono = last_chunk_mono
             while not runtime.stop_event.is_set():
                 if (
                     runtime.paused
@@ -1501,6 +1631,28 @@ def listen_for_wake_word(
                     or runtime.recording_sample_event.is_set()
                 ):
                     return None
+                now_wall = time.time()
+                now_mono = time.monotonic()
+                if (now_wall - last_wall) > 8.0:
+                    recover_reason = "sleep_wake"
+                    break
+                last_wall = now_wall
+                if not stream.active or stream.stopped:
+                    recover_reason = "stream_inactive"
+                    break
+                if (now_mono - last_chunk_mono) > 3.5:
+                    recover_reason = "callback_timeout"
+                    break
+                if (
+                    not was_speaking
+                    and cfg.mic_mode in ("built-in", "default")
+                    and (now_mono - last_dev_check_mono) >= 20.0
+                ):
+                    last_dev_check_mono = now_mono
+                    new_idx, new_name = resolve_input_device(cfg.mic_mode)
+                    if new_idx != device_idx or new_name != runtime.active_device:
+                        recover_reason = "device_changed"
+                        break
                 if status_events:
                     detail = status_events.popleft()
                     status_events.clear()
@@ -1512,6 +1664,7 @@ def listen_for_wake_word(
                     samples = audio_q.get(timeout=0.08)
                 except queue.Empty:
                     continue
+                last_chunk_mono = time.monotonic()
 
                 speaking = False
                 for offset in range(0, len(samples), 512):
@@ -1604,6 +1757,9 @@ def listen_for_wake_word(
                         return ret
     finally:
         runtime.mic_released_event.set()
+    if recover_reason and not runtime.stop_event.is_set():
+        runtime.log("audio_stream_recovered", reason=recover_reason, prev_device=runtime.active_device)
+        reset_portaudio()
     return None
 
 
@@ -1851,6 +2007,39 @@ def get_cached_probes(
         return ax_status, mics, projects
 
 
+_ASSET_LOCK = threading.Lock()
+_CACHED_HTML_BYTES = b"<h1>Voice Wake</h1>"
+_CACHED_HTML_MTIME = 0.0
+_CACHED_PRELOAD_BYTES = FALLBACK_PRELOAD_JS.encode("utf-8")
+_CACHED_PRELOAD_MTIME = 0.0
+
+
+def get_index_html() -> tuple[bytes, int]:
+    global _CACHED_HTML_BYTES, _CACHED_HTML_MTIME
+    with _ASSET_LOCK:
+        try:
+            st = INDEX_HTML_PATH.stat()
+            if st.st_mtime != _CACHED_HTML_MTIME:
+                _CACHED_HTML_BYTES = INDEX_HTML_PATH.read_bytes()
+                _CACHED_HTML_MTIME = st.st_mtime
+        except OSError:
+            pass
+        return _CACHED_HTML_BYTES, int(_CACHED_HTML_MTIME)
+
+
+def get_preload_js() -> bytes:
+    global _CACHED_PRELOAD_BYTES, _CACHED_PRELOAD_MTIME
+    with _ASSET_LOCK:
+        try:
+            st = PRELOAD_JS_PATH.stat()
+            if st.st_mtime != _CACHED_PRELOAD_MTIME:
+                _CACHED_PRELOAD_BYTES = PRELOAD_JS_PATH.read_bytes()
+                _CACHED_PRELOAD_MTIME = st.st_mtime
+        except OSError:
+            pass
+        return _CACHED_PRELOAD_BYTES
+
+
 def start_web_server(runtime: RuntimeState, port: int, ui_token: str) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1894,17 +2083,12 @@ def start_web_server(runtime: RuntimeState, port: int, ui_token: str) -> Threadi
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             if parsed.path == "/preload.js":
-                js = (
-                    PRELOAD_JS_PATH.read_text(encoding="utf-8")
-                    if PRELOAD_JS_PATH.is_file()
-                    else FALLBACK_PRELOAD_JS
-                )
-                self._send_bytes(200, "application/javascript; charset=utf-8", js.encode("utf-8"))
+                self._send_bytes(200, "application/javascript; charset=utf-8", get_preload_js())
                 return
 
             if parsed.path == "/":
-                html = INDEX_HTML_PATH.read_text(encoding="utf-8") if INDEX_HTML_PATH.is_file() else "<h1>Voice Wake</h1>"
-                self._send_bytes(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                html_bytes, _ = get_index_html()
+                self._send_bytes(200, "text/html; charset=utf-8", html_bytes)
                 return
 
             if not self._check_token(parsed):
@@ -1943,7 +2127,8 @@ def start_web_server(runtime: RuntimeState, port: int, ui_token: str) -> Threadi
                 st["available_projects"] = projects
                 st["available_models"] = DEFAULT_MODEL_OPTIONS
                 st["available_efforts"] = ["", "Low", "Medium", "High", "Extra High"]
-                st["ui_mtime"] = int(INDEX_HTML_PATH.stat().st_mtime) if INDEX_HTML_PATH.is_file() else 0
+                _, ui_mtime = get_index_html()
+                st["ui_mtime"] = ui_mtime
                 st["system_lang"] = SYSTEM_LANG
                 self._send_json(200, st)
                 return
@@ -2125,43 +2310,41 @@ def start_web_server(runtime: RuntimeState, port: int, ui_token: str) -> Threadi
 
                     captured: np.ndarray | None = None
                     deadline = time.monotonic() + max_sec
-                    with sd.InputStream(
-                        samplerate=SAMPLE_RATE,
-                        channels=1,
-                        dtype="float32",
-                        blocksize=512,
-                        device=dev_idx,
-                        callback=rec_cb,
-                    ):
-                        while time.monotonic() < deadline and not runtime.stop_event.is_set():
-                            try:
-                                chunk = rec_q.get(timeout=0.08)
-                            except queue.Empty:
-                                continue
-                            vad.accept_waveform(chunk)
-                            while not vad.empty():
-                                seg = vad.front
-                                arr = np.array(seg.samples, dtype=np.float32)
-                                vad.pop()
-                                dur = len(arr) / float(SAMPLE_RATE)
-                                rms = float(np.sqrt(np.mean(np.square(arr)))) if arr.size > 0 else 0.0
-                                if 0.12 <= dur <= 1.50 and rms >= 0.005:
-                                    captured = arr
+                    try:
+                        with open_input_stream(dev_idx, 512, rec_cb, latency=None):
+                            while time.monotonic() < deadline and not runtime.stop_event.is_set():
+                                try:
+                                    chunk = rec_q.get(timeout=0.08)
+                                except queue.Empty:
+                                    continue
+                                vad.accept_waveform(chunk)
+                                while not vad.empty():
+                                    seg = vad.front
+                                    arr = np.array(seg.samples, dtype=np.float32)
+                                    vad.pop()
+                                    dur = len(arr) / float(SAMPLE_RATE)
+                                    rms = float(np.sqrt(np.mean(np.square(arr)))) if arr.size > 0 else 0.0
+                                    if 0.12 <= dur <= 1.50 and rms >= 0.005:
+                                        captured = arr
+                                        break
+                                if captured is not None:
                                     break
-                            if captured is not None:
-                                break
-                        if captured is None:
-                            vad.accept_waveform(np.zeros(int(SAMPLE_RATE * 0.4), dtype=np.float32))
-                            vad.flush()
-                            while not vad.empty():
-                                seg = vad.front
-                                arr = np.array(seg.samples, dtype=np.float32)
-                                vad.pop()
-                                dur = len(arr) / float(SAMPLE_RATE)
-                                rms = float(np.sqrt(np.mean(np.square(arr)))) if arr.size > 0 else 0.0
-                                if 0.12 <= dur <= 1.50 and rms >= 0.005:
-                                    captured = arr
-                                    break
+                            if captured is None:
+                                vad.accept_waveform(np.zeros(int(SAMPLE_RATE * 0.4), dtype=np.float32))
+                                vad.flush()
+                                while not vad.empty():
+                                    seg = vad.front
+                                    arr = np.array(seg.samples, dtype=np.float32)
+                                    vad.pop()
+                                    dur = len(arr) / float(SAMPLE_RATE)
+                                    rms = float(np.sqrt(np.mean(np.square(arr)))) if arr.size > 0 else 0.0
+                                    if 0.12 <= dur <= 1.50 and rms >= 0.005:
+                                        captured = arr
+                                        break
+                    except Exception as exc:  # noqa: BLE001
+                        runtime.log("sample_record_error", error=str(exc))
+                        self._send_json(500, {"ok": False, "error": f"audio_error: {exc}"})
+                        return
 
                     if captured is None:
                         self._send_json(400, {"ok": False, "error": "no_speech_detected"})
@@ -2350,6 +2533,23 @@ def cmd_daemon(
         web_server = start_web_server(runtime, port, ui_token)
 
     try:
+        initial_ppid = os.getppid()
+        if port > 0 and initial_ppid > 1:
+            def _watch_parent() -> None:
+                while not runtime.stop_event.wait(5.0):
+                    cur_ppid = os.getppid()
+                    if cur_ppid != initial_ppid:
+                        runtime.log("parent_exited", old_ppid=initial_ppid, new_ppid=cur_ppid)
+                        runtime.stop_event.set()
+                        runtime.reload_event.set()
+                        return
+
+            threading.Thread(
+                target=_watch_parent,
+                daemon=True,
+                name="voice-wake-parent-watchdog",
+            ).start()
+
         if runtime.hotkey_watcher is not None:
             runtime.hotkey_watcher.reconfigure(cfg.hotkey_enabled, cfg.hotkey)
         threading.Thread(
@@ -2381,6 +2581,10 @@ def cmd_daemon(
             web_port=port,
         )
 
+        audio_err_streak = 0
+        last_err_msg = ""
+        last_err_log_ts = 0.0
+
         while not runtime.stop_event.is_set():
             runtime.reload_event.clear()
 
@@ -2407,7 +2611,7 @@ def cmd_daemon(
                     runtime.set_state("hotkey_only" if cur_cfg.hotkey_enabled else "paused")
                 else:
                     runtime.set_state("cooldown")
-                time.sleep(cur_cfg.cooldown_sec)
+                runtime.stop_event.wait(cur_cfg.cooldown_sec)
                 continue
 
             with runtime.lock:
@@ -2430,13 +2634,28 @@ def cmd_daemon(
                 runtime.active_device = dev_name
                 runtime.active_device_index = dev_idx
             runtime.set_state("listening")
+            listen_start = time.monotonic()
             try:
                 runtime.log("listening", device_index=dev_idx, device_name=dev_name)
                 keyword = listen_for_wake_word(cur_spotter, dev_idx, runtime, cur_cfg)
+                if (time.monotonic() - listen_start) >= 5.0:
+                    audio_err_streak = 0
             except Exception as exc:  # noqa: BLE001
-                runtime.set_state("error", str(exc))
-                runtime.log("audio_error", error=str(exc))
-                time.sleep(2.0)
+                audio_err_streak += 1
+                err_str = str(exc)
+                runtime.set_state("error", err_str)
+                now_err = time.monotonic()
+                if (
+                    audio_err_streak in (1, 3)
+                    or err_str != last_err_msg
+                    or (now_err - last_err_log_ts) >= 60.0
+                ):
+                    last_err_msg = err_str
+                    last_err_log_ts = now_err
+                    runtime.log("audio_error", error=err_str, streak=audio_err_streak)
+                reset_portaudio()
+                backoff_sec = min(8.0, float(2 ** min(audio_err_streak - 1, 3)))
+                runtime.stop_event.wait(backoff_sec)
                 continue
 
             if runtime.stop_event.is_set() or not keyword:
@@ -2461,13 +2680,13 @@ def cmd_daemon(
                     threshold=cur_cfg.keywords_threshold,
                     score=cur_cfg.keywords_score,
                 )
-                time.sleep(0.6)
+                runtime.stop_event.wait(0.6)
                 continue
 
             runtime.log("wake_detected", keyword=keyword)
             handle_wake_handoff(cur_cfg, dev_idx, runtime=runtime, dry_run_submit=dry_run_submit)
             runtime.set_state("cooldown")
-            time.sleep(cur_cfg.cooldown_sec)
+            runtime.stop_event.wait(cur_cfg.cooldown_sec)
     finally:
         _AX_HELPER_CLIENT.close()
         if runtime.hotkey_watcher is not None:
