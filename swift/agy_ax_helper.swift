@@ -929,15 +929,15 @@ func runPrepare(project: String, projectId: String, modelKeyword: String, effort
 
     // 3. Verify or select target model & thinking effort
     func extractCurrentModelLabel(_ desc: String) -> String {
-        if let range = desc.range(of: "current: ", options: .caseInsensitive) {
-            let tail = String(desc[range.upperBound...])
-            return (tail.split(separator: ",").first.map(String.init) ?? tail).trimmingCharacters(in: .whitespacesAndNewlines)
+        var raw = desc
+        if let range = raw.range(of: "current: ", options: .caseInsensitive) {
+            raw = String(raw[range.upperBound...])
+        } else if raw.hasPrefix("Model: ") {
+            raw = String(raw.dropFirst("Model: ".count))
         }
-        if desc.hasPrefix("Model: ") {
-            let tail = String(desc.dropFirst("Model: ".count))
-            return (tail.split(separator: ",").first.map(String.init) ?? tail).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return desc.trimmingCharacters(in: .whitespacesAndNewlines)
+        let beforeComma = raw.split(separator: ",").first.map(String.init) ?? raw
+        let beforeSentence = beforeComma.components(separatedBy: ". ").first ?? beforeComma
+        return beforeSentence.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func normalizeTargetEffort(_ raw: String) -> String {
@@ -1010,6 +1010,56 @@ func runPrepare(project: String, projectId: String, modelKeyword: String, effort
         return findFirst(root, maxNodes: 3500, maxDepth: 45, where: matchesModelItem)
     }
 
+    func matchesEffortLabel(_ rawLabel: String, normEffort: String) -> Bool {
+        let low = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !low.isEmpty else { return false }
+        if low.contains("gemini") || low.contains("claude") || low.contains("orchestrator") || low.contains("gpt") {
+            return false
+        }
+        let firstLine = (low.split(whereSeparator: { $0.isNewline }).first.map(String.init) ?? low)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch normEffort {
+        case "extra high":
+            return firstLine == "extra high" || firstLine == "extra" || firstLine == "xhigh" ||
+                firstLine.hasPrefix("extra high ") || firstLine.hasPrefix("extra high(") ||
+                firstLine.hasPrefix("xhigh ") || firstLine.hasPrefix("extra ")
+        case "high":
+            return (firstLine == "high" || firstLine.hasPrefix("high ") || firstLine.hasPrefix("high(")) &&
+                !firstLine.contains("extra")
+        case "medium":
+            return firstLine == "medium" || firstLine.hasPrefix("medium ") || firstLine.hasPrefix("medium(")
+        case "low":
+            return firstLine == "low" || firstLine.hasPrefix("low ") || firstLine.hasPrefix("low(")
+        default:
+            return firstLine == normEffort
+        }
+    }
+
+    func findEffortItem(_ root: AXUIElement, normEffort: String) -> AXUIElement? {
+        func matchesEffortEl(_ el: AXUIElement) -> Bool {
+            if isModelSelector(el) { return false }
+            let r = axString(el, kAXRoleAttribute)
+            guard r == "AXMenuItem" || r == "AXButton" || r == "AXRadioButton" else { return false }
+            return matchesEffortLabel(candidateLabel(el), normEffort: normEffort)
+        }
+
+        let tokens: [String] = (normEffort == "extra high") ? ["Extra High", "Extra", "XHigh"] : [normEffort]
+        for token in tokens where !token.isEmpty {
+            for el in axSearch(root, key: "AXControlSearchKey", text: token, limit: 25) where matchesEffortEl(el) {
+                return el
+            }
+            for el in axSearch(root, text: token, limit: 25) where matchesEffortEl(el) {
+                return el
+            }
+        }
+        for subMenu in findAll(root, maxNodes: 5000, maxDepth: 45, where: { axString($0, kAXRoleAttribute) == "AXMenu" }).reversed() {
+            if let hit = findFirst(subMenu, maxNodes: 100, maxDepth: 6, where: matchesEffortEl) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     let normEffort = normalizeTargetEffort(effort)
     let targetModelLow = modelKeyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if modelBtn == nil {
@@ -1017,6 +1067,7 @@ func runPrepare(project: String, projectId: String, modelKeyword: String, effort
     }
     var modelDesc = modelBtn.map { axString($0, kAXDescriptionAttribute) } ?? ""
     if !modelAndEffortMatch(modelDesc, targetModel: modelKeyword, targetEffort: normEffort), let mBtn = modelBtn {
+        let origMouse = CGEvent(source: nil)?.location
         _ = axPress(mBtn)
         var targetItem: AXUIElement?
         var reopened = false
@@ -1029,7 +1080,7 @@ func runPrepare(project: String, projectId: String, modelKeyword: String, effort
                 break
             }
             if !reopened && Date().timeIntervalSince(menuStart) >= 0.55 {
-                let hasMenu = findFirst(wa, maxNodes: 1500, maxDepth: 35, where: { axString($0, kAXRoleAttribute) == "AXMenu" }) != nil
+                let hasMenu = !axSearch(wa, key: "AXControlSearchKey", text: "View Usage", limit: 3).isEmpty
                 if !hasMenu {
                     reopened = true
                     _ = axPress(mBtn)
@@ -1038,15 +1089,33 @@ func runPrepare(project: String, projectId: String, modelKeyword: String, effort
         }
         // Search inside main webArea for target model menu item
         if let targetItem = targetItem {
-            if !normEffort.isEmpty && !targetModelLow.hasPrefix("orchestrator"), let pt = axCenter(targetItem) {
-                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
-                usleep(400_000)
-                if let subMenu = findFirst(wa, maxNodes: 5000, maxDepth: 45, where: { axString($0, kAXRoleAttribute) == "AXMenu" }),
-                   let effItem = findFirst(subMenu, maxNodes: 100, maxDepth: 6, where: { el in
-                       guard axString(el, kAXRoleAttribute) == "AXMenuItem" else { return false }
-                       let lbl = candidateLabel(el).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                       return lbl == normEffort || (normEffort == "extra high" && lbl == "extra")
-                   }) {
+            if !normEffort.isEmpty && !targetModelLow.hasPrefix("orchestrator") {
+                var effItem = findEffortItem(wa, normEffort: normEffort)
+                if effItem == nil, let pt = axCenter(targetItem) {
+                    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: pt.x - 6, y: pt.y), mouseButton: .left)?.post(tap: .cghidEventTap)
+                    usleep(35_000)
+                    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+
+                    var nudged = false
+                    let hoverStart = Date()
+                    let hoverDeadline = hoverStart.addingTimeInterval(1.2)
+                    while Date() < hoverDeadline {
+                        usleep(120_000)
+                        if let found = findEffortItem(wa, normEffort: normEffort) {
+                            effItem = found
+                            break
+                        }
+                        if !nudged && Date().timeIntervalSince(hoverStart) >= 0.50 {
+                            nudged = true
+                            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: CGPoint(x: pt.x + 6, y: pt.y), mouseButton: .left)?.post(tap: .cghidEventTap)
+                            usleep(30_000)
+                            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                            _ = AXUIElementSetAttributeValue(targetItem, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                            sendKeyCombo(keyCode: 124, flags: []) // Right arrow submenu fallback
+                        }
+                    }
+                }
+                if let effItem = effItem {
                     _ = axPress(effItem)
                     usleep(350_000)
                 } else {
@@ -1058,10 +1127,14 @@ func runPrepare(project: String, projectId: String, modelKeyword: String, effort
                 usleep(350_000)
             }
         }
-        // Close menu if still open
-        if findFirst(wa, maxNodes: 3000, maxDepth: 40, where: { axString($0, kAXRoleAttribute) == "AXMenu" }) != nil {
+        // Close menu if still open (fast predicate check replaces slow 3000-node BFS)
+        if findTargetModelItem(wa) != nil ||
+            !axSearch(wa, key: "AXControlSearchKey", text: "View Usage", limit: 3).isEmpty {
             sendKeyCombo(keyCode: 53, flags: []) // Escape
             usleep(150_000)
+        }
+        if let origMouse = origMouse {
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: origMouse, mouseButton: .left)?.post(tap: .cghidEventTap)
         }
         modelBtn = getComposerHandles(axApp, wa).modelBtn
         modelDesc = modelBtn.map { axString($0, kAXDescriptionAttribute) } ?? ""
