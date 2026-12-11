@@ -5,7 +5,7 @@
 <h1 align="center">Voice Wake for Antigravity</h1>
 
 <p align="center">
-  Offline macOS wake-word &amp; global hotkey plugin for Google Antigravity, with a clean bilingual Auxiliary Pane UI.
+  Offline macOS wake-word &amp; global hotkey plugin for Google Antigravity, with a clean bilingual left-sidebar Plugins UI.
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@
 - **Coexisting macOS Global Hotkey**: Native Carbon hotkey (`ctrl+g` by default, customizable via in-UI key capture) works even while voice listening is paused, without needing macOS Input Monitoring permissions.
 - **Bluetooth Audio Protection**: Defaults to `mic_mode: "built-in"` so listening on your Mac's built-in mic never forces Bluetooth headphones into low-bandwidth HFP call mode.
 - **Auto-Submit on Speech Pause**: Combines local Silero VAD with Antigravity composer text monitoring to stop dictation and submit cleanly after a configurable pause (`1.8s` default).
-- **Clean Bilingual Auxiliary Pane UI (`Status` / `Wake` / `Settings`)**:
+- **Clean Bilingual Plugins Panel UI (`Status` / `Wake` / `Settings`)**:
   - Automatically follows your macOS system language (Simplified Chinese for `zh*`, English for everything else), with manual override in **Settings → Interface → Language**.
   - Pure **Status** view with persistent live status, quick Pause/Start & Test Wake controls, live config summary, and debounced auto-save across all settings.
   - Built-in environment check, non-submitting workflow test, and human-readable activity log under **Settings → Diagnostics & Activity**.
@@ -58,7 +58,7 @@ What `install.sh` does:
 4. Initializes `~/.local/share/antigravity-voice-wake/config.json` from [config.example.json](./sidecars/voice-wake/config.example.json).
 5. Installs a self-contained plugin copy into `~/.gemini/config/plugins/voice-wake` (so auto-start and background listening stay unaffected even if the cloned repo sits on an external/network drive; pass `./install.sh --link` for symlink dev mode) and enables the Sidecar UI.
 
-Once installed, open the **Voice Wake** side panel in Antigravity (or ask your assistant `/voice-wake`).
+Once installed, open **Voice Wake** from the **Plugins** section in Antigravity's left sidebar (or ask your assistant `/voice-wake`).
 
 ## Panel Overview
 
@@ -95,7 +95,7 @@ antigravity-voice-wake/
 ├── swift/agy_ax_helper.swift       # Native macOS AX + Carbon hotkey helper
 ├── skills/voice-wake/SKILL.md      # Agent skill for managing Voice Wake
 ├── sidecars/voice-wake/
-│   ├── sidecar.json                # Auxiliary Pane Sidecar manifest
+│   ├── sidecar.json                # Sidebar Plugins Sidecar manifest
 │   ├── config.example.json         # Default configuration template
 │   ├── voice_wake.py               # Audio pipeline, KWS/VAD daemon & HTTP API
 │   ├── index.html                  # Bilingual 3-tab Sidecar control panel

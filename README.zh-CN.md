@@ -58,7 +58,7 @@ chmod +x install.sh uninstall.sh
 4. 按 [config.example.json](./sidecars/voice-wake/config.example.json) 初始化 `~/.local/share/antigravity-voice-wake/config.json`；
 5. 将插件完整安装到 `~/.gemini/config/plugins/voice-wake` 本地目录（避免源仓库位于外置盘或网络卷时影响随 Antigravity 自启与后台驻留；如需开发软链接模式可加 `--link` 参数），并启用 Sidecar 控制面板。
 
-安装完成后，在 Antigravity 右侧栏打开 **Voice Wake** 面板（或在对话中使用 `/voice-wake` 技能）即可开始使用。
+安装完成后，可在 Antigravity **左侧边栏 `Plugins` 区域** 直接点击 **Voice Wake** 打开面板（或在对话中使用 `/voice-wake` 技能）。
 
 ## 面板功能说明
 

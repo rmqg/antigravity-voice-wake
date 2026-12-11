@@ -3,21 +3,19 @@ name: voice-wake
 description: >-
   Manage, configure, diagnose, and control the Antigravity Voice Wake macOS plugin
   (offline wake-word detection via English KWS or recorded voice samples, global
-  macOS hotkey, Auxiliary Pane Web UI, microphone mode, silence auto-submit timeout,
+  macOS hotkey, left-sidebar Plugins Web UI, microphone mode, silence auto-submit timeout,
   and logs). Use when the user asks to check voice wake status, change the wake mode
   or phrase, switch UI language, adjust pause timeout, switch microphone, or open
-  the Voice Wake side panel.
+  the Voice Wake panel.
 ---
 
 # Voice Wake Plugin Control
 
-The **Voice Wake** plugin runs an offline wake-word Sidecar (`voice-wake/voice-wake`) on macOS with an Auxiliary Pane Web UI.
+The **Voice Wake** plugin runs an offline wake-word Sidecar (`voice-wake/voice-wake`) on macOS with a Web UI tab listed in the left sidebar **Plugins** section (`SIDECAR_UI_ENTRYPOINT_SIDEBAR`).
 
-## Quick Open Side Panel
+## Opening the Panel
 
-When the Sidecar is enabled and running, surface this pill so the user can open the panel directly:
-
-`[Voice Wake](sidecar://voice-wake/voice-wake/)`
+Once the plugin is enabled and running, the user can open **Voice Wake** directly from the **Plugins** section in Antigravity's left sidebar (or manage plugin status at `[Voice Wake](customization://voice-wake)`).
 
 ## Paths (User Runtime Data)
 
