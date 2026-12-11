@@ -642,10 +642,14 @@
     .live-guidance.info { color: var(--vw-accent); }
 
     .quick-jumps {
-      display: flex;
-      flex-wrap: wrap;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px;
       margin-top: 14px;
+    }
+    .quick-jumps .btn-soft {
+      width: 100%;
+      height: 34px;
     }
 
     .card-divider {
@@ -655,11 +659,14 @@
     }
 
     .diag-actions {
-      display: flex;
-      align-items: center;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px;
     }
-    .diag-actions .btn-soft { flex: 1; height: 34px; }
+    .diag-actions .btn-soft {
+      width: 100%;
+      height: 34px;
+    }
 
     .diag-hint {
       margin-top: 10px;
